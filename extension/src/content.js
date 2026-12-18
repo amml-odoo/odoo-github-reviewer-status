@@ -1,9 +1,11 @@
 (() => {
   const BADGE_CLASS = "leave-status-badge";
-  const PROCESSED_ATTR = "data-leave-status-checked";
   const BANNER_CLASS = "leave-status-session-banner";
   const LOG_PREFIX = "[Reviewer Leave Status]";
-  let lastKnownStatuses = [];
+  const SCAN_DELAY_MS = 250;
+  const statusCache = new Map();
+  const pending = new Set();
+  let scanTimer = null;
 
   const STATUS_META = {
     on_leave: { icon: "🌴", className: "on-leave", label: "On Leave" },
@@ -12,63 +14,120 @@
     error: { icon: "⚠️", className: "error", label: "Could not check leave status" },
   };
 
-  function findReviewerLinks() {
-    // GitHub's PR sidebar "Reviewers" section: a heading followed by a list of
-    // avatar links pointing at /<username>. We locate the section by its
-    // heading text (stable across GitHub's markup changes) rather than a
-    // specific class name.
-    const headings = Array.from(
-      document.querySelectorAll("h2, h3, [class*='discussion-sidebar-heading']")
-    );
-    const reviewersHeading = headings.find((h) =>
-      h.textContent.trim().toLowerCase().startsWith("reviewers")
-    );
-    if (!reviewersHeading) return [];
+  const PR_PATH_RE = /^\/[^/]+\/[^/]+\/pull\/\d+/;
+  const USERNAME_RE = /^[a-z\d](?:[a-z\d-]{0,38})$/i;
+  const OTHER_SECTION_HEADINGS = new Set([
+    "assignees",
+    "labels",
+    "projects",
+    "milestone",
+    "development",
+    "notifications",
+    "participants",
+  ]);
+  const IGNORED_ANCESTORS = "[role='dialog'], [role='menu'], [role='listbox'], details-menu, [popover]";
 
-    const container = reviewersHeading.closest("div")?.parentElement || reviewersHeading.parentElement;
-    if (!container) return [];
-
-    const links = Array.from(container.querySelectorAll("a[href^='/']"));
-    return links.filter((link) => {
-      const href = link.getAttribute("href") || "";
-      // Reviewer profile links look like "/username", not "/org/repo/..."
-      return /^\/[^/]+\/?$/.test(href) && link.querySelector("img");
-    });
+  function isPullRequestPage() {
+    return PR_PATH_RE.test(location.pathname);
   }
 
-  function extractUsername(link) {
-    const href = link.getAttribute("href") || "";
-    return href.replace(/^\//, "").replace(/\/$/, "");
+  function ownText(el) {
+    return Array.from(el.childNodes)
+      .filter((n) => n.nodeType === Node.TEXT_NODE)
+      .map((n) => n.textContent)
+      .join("")
+      .trim()
+      .toLowerCase();
   }
 
-  function findRowContainer(link) {
-    // The avatar link alone only wraps the <img>; the reviewer's visible
-    // username lives in a sibling element a level or two up. Climb until we
-    // reach an ancestor whose text is longer than the link's own text (i.e.
-    // it also contains the name), so the badge can be appended after it.
-    const linkTextLength = (link.textContent || "").trim().length;
-    let node = link.parentElement;
-    for (let i = 0; i < 5 && node && node !== document.body; i++) {
-      if (node.textContent.trim().length > linkTextLength) {
-        return node;
-      }
+  function findHeadings(text) {
+    const xpath = `//*[not(self::script or self::style or self::option)][text()[translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = '${text}']]`;
+    const snapshot = document.evaluate(xpath, document.body, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+    const nodes = [];
+    for (let i = 0; i < snapshot.snapshotLength; i++) {
+      const node = snapshot.snapshotItem(i);
+      if (!node.closest(IGNORED_ANCESTORS)) nodes.push(node);
+    }
+    return nodes;
+  }
+
+  function usernameFromElement(el) {
+    const hovercard = el.getAttribute("data-hovercard-url") || "";
+    const hovercardMatch = /^\/users\/([^/]+)\/hovercard/.exec(hovercard);
+    if (hovercardMatch) return hovercardMatch[1];
+    if (el.tagName !== "A" || !el.hasAttribute("href")) return null;
+    let url;
+    try {
+      url = new URL(el.getAttribute("href"), location.origin);
+    } catch {
+      return null;
+    }
+    if (url.origin !== location.origin) return null;
+    const match = /^\/([^/]+)\/?$/.exec(url.pathname);
+    return match && USERNAME_RE.test(match[1]) ? match[1] : null;
+  }
+
+  function containsOtherSection(el) {
+    return Array.from(el.querySelectorAll("h2, h3, h4, h5, span, div, button, summary")).some((child) =>
+      OTHER_SECTION_HEADINGS.has(ownText(child))
+    );
+  }
+
+  function findReviewerSection(heading) {
+    let node = heading.parentElement;
+    for (let i = 0; i < 8 && node && node !== document.body; i++) {
+      if (containsOtherSection(node)) return null;
+      if (collectUserElements(node).length > 0) return node;
       node = node.parentElement;
     }
-    return link.parentElement;
+    return null;
   }
 
-  function removeBadge(link) {
-    const row = findRowContainer(link);
-    row.querySelectorAll(`.${BADGE_CLASS}`).forEach((el) => el.remove());
-    link.removeAttribute(PROCESSED_ATTR);
+  function collectUserElements(root) {
+    return Array.from(root.querySelectorAll("a[href], [data-hovercard-url]")).filter(
+      (el) => !el.closest(IGNORED_ANCESTORS) && usernameFromElement(el)
+    );
   }
 
-  function injectBadge(link, status) {
-    if (link.hasAttribute(PROCESSED_ATTR)) return;
-    link.setAttribute(PROCESSED_ATTR, "true");
+  function badgeTarget(elements, username) {
+    const lower = username.toLowerCase();
+    for (const el of elements) {
+      const match = [el, ...el.querySelectorAll("*")].find((child) => ownText(child) === lower);
+      if (match) return match;
+    }
+    return elements[elements.length - 1];
+  }
 
+  function findReviewerAnchors() {
+    if (!isPullRequestPage()) return new Map();
+    const anchors = new Map();
+    findHeadings("reviewers").forEach((heading) => {
+      const section = findReviewerSection(heading);
+      if (!section) return;
+      const byUsername = new Map();
+      collectUserElements(section).forEach((el) => {
+        const username = usernameFromElement(el);
+        if (!byUsername.has(username)) byUsername.set(username, []);
+        byUsername.get(username).push(el);
+      });
+      byUsername.forEach((elements, username) => {
+        if (!anchors.has(username)) anchors.set(username, []);
+        anchors.get(username).push(badgeTarget(elements, username));
+      });
+    });
+    return anchors;
+  }
+
+  function hasBadge(anchor) {
+    return Boolean(anchor.nextElementSibling?.classList.contains(BADGE_CLASS));
+  }
+
+  function removeBadges() {
+    document.querySelectorAll(`.${BADGE_CLASS}`).forEach((el) => el.remove());
+  }
+
+  function buildBadge(status) {
     const meta = STATUS_META[status.status] || STATUS_META.unknown;
-
     const badge = document.createElement("span");
     badge.className = `${BADGE_CLASS} ${meta.className}`;
     badge.textContent = meta.icon;
@@ -79,10 +138,12 @@
     } else {
       badge.title = meta.label;
     }
-    
+    return badge;
+  }
 
-    const row = findRowContainer(link);
-    row.appendChild(badge);
+  function injectBadge(anchor, status) {
+    if (hasBadge(anchor)) return;
+    anchor.after(buildBadge(status));
   }
 
   function showSessionBanner(odooBaseUrl) {
@@ -114,74 +175,83 @@
     });
   }
 
-  async function runCheck(links) {
-    const usernames = links.map(extractUsername).filter(Boolean);
-    const uniqueUsernames = Array.from(new Set(usernames));
-    if (uniqueUsernames.length === 0) return;
+  function paintBadges(anchors) {
+    anchors.forEach((elements, username) => {
+      const status = statusCache.get(username.toLowerCase());
+      if (!status || status.status === "skipped") return;
+      elements.forEach((el) => injectBadge(el, status));
+    });
+  }
 
-    console.debug(`${LOG_PREFIX} checking leave status for`, uniqueUsernames);
-    const response = await sendMessageAsync({ type: "CHECK_LEAVE", usernames: uniqueUsernames });
+  function currentStatuses() {
+    return Array.from(findReviewerAnchors().keys())
+      .map((username) => statusCache.get(username.toLowerCase()))
+      .filter((status) => status && status.status !== "skipped");
+  }
+
+  async function runCheck(usernames) {
+    usernames.forEach((u) => pending.add(u.toLowerCase()));
+    console.debug(`${LOG_PREFIX} checking leave status for`, usernames);
+    const response = await sendMessageAsync({ type: "CHECK_LEAVE", usernames });
+    usernames.forEach((u) => pending.delete(u.toLowerCase()));
 
     if (!response.ok) {
       console.error(`${LOG_PREFIX} lookup failed:`, response.error);
-
-      if (response.code === "NOT_LOGGED_IN") {
-        // One clear banner beats a warning icon next to every reviewer.
-        showSessionBanner(response.odooBaseUrl);
-        lastKnownStatuses = uniqueUsernames.map((username) => ({
+      const notLoggedIn = response.code === "NOT_LOGGED_IN";
+      if (notLoggedIn) showSessionBanner(response.odooBaseUrl);
+      usernames.forEach((username) =>
+        statusCache.set(username.toLowerCase(), {
           username,
           status: "error",
-          errorMessage: "Not logged into Odoo",
-        }));
-        return;
-      }
-
-      links.forEach((link) =>
-        injectBadge(link, { status: "error", errorMessage: response.error })
+          errorMessage: notLoggedIn ? "Not logged into Odoo" : response.error,
+          silent: notLoggedIn,
+        })
       );
-      lastKnownStatuses = uniqueUsernames.map((username) => ({
-        username,
-        status: "error",
-        errorMessage: response.error,
-      }));
-      return;
+    } else {
+      hideSessionBanner();
+      console.debug(`${LOG_PREFIX} results:`, response.results);
+      const returned = new Set();
+      response.results.forEach((r) => {
+        statusCache.set(r.username.toLowerCase(), r);
+        returned.add(r.username.toLowerCase());
+      });
+      usernames
+        .filter((u) => !returned.has(u.toLowerCase()))
+        .forEach((username) => statusCache.set(username.toLowerCase(), { username, status: "skipped" }));
     }
 
-    hideSessionBanner();
-    console.debug(`${LOG_PREFIX} results:`, response.results);
-    const byUsername = {};
-    response.results.forEach((r) => {
-      byUsername[r.username.toLowerCase()] = r;
+    const anchors = findReviewerAnchors();
+    anchors.forEach((elements, username) => {
+      if (statusCache.get(username.toLowerCase())?.silent) anchors.delete(username);
     });
-
-    links.forEach((link) => {
-      const username = extractUsername(link);
-      const status = byUsername[username.toLowerCase()];
-      if (status) injectBadge(link, status);
-    });
-
-    lastKnownStatuses = response.results;
+    paintBadges(anchors);
   }
 
   function checkAndAnnotateReviewers() {
-    const links = findReviewerLinks().filter((l) => !l.hasAttribute(PROCESSED_ATTR));
-    if (links.length === 0) {
-      console.debug(`${LOG_PREFIX} no unprocessed reviewer links found on this pass`);
-      return;
-    }
-    runCheck(links);
+    const anchors = findReviewerAnchors();
+    if (anchors.size === 0) return;
+    const visible = new Map();
+    anchors.forEach((elements, username) => {
+      if (!statusCache.get(username.toLowerCase())?.silent) visible.set(username, elements);
+    });
+    paintBadges(visible);
+    const unchecked = Array.from(anchors.keys()).filter(
+      (u) => !statusCache.has(u.toLowerCase()) && !pending.has(u.toLowerCase())
+    );
+    if (unchecked.length > 0) runCheck(unchecked);
   }
 
   async function refreshAllReviewers() {
-    const links = findReviewerLinks();
-    links.forEach(removeBadge);
-    await runCheck(links);
-    return lastKnownStatuses;
+    removeBadges();
+    statusCache.clear();
+    const usernames = Array.from(findReviewerAnchors().keys());
+    if (usernames.length > 0) await runCheck(usernames);
+    return currentStatuses();
   }
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === "GET_REVIEWER_STATUS") {
-      sendResponse({ ok: true, results: lastKnownStatuses });
+      sendResponse({ ok: true, results: currentStatuses() });
       return false;
     }
     if (message.type === "REFRESH_LEAVE_STATUS") {
@@ -191,12 +261,16 @@
     return false;
   });
 
-  // Initial pass, and re-run on GitHub's client-side navigation / async
-  // sidebar loading (PR pages are a React SPA, no full page reload).
+  function scheduleScan() {
+    if (scanTimer) return;
+    scanTimer = setTimeout(() => {
+      scanTimer = null;
+      checkAndAnnotateReviewers();
+    }, SCAN_DELAY_MS);
+  }
+
   checkAndAnnotateReviewers();
 
-  const observer = new MutationObserver(() => {
-    checkAndAnnotateReviewers();
-  });
+  const observer = new MutationObserver(scheduleScan);
   observer.observe(document.body, { childList: true, subtree: true });
 })();

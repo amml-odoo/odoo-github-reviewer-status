@@ -13,9 +13,14 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://github.com/*/*/pull/*"],
+      "matches": ["https://github.com/*"],
       "js": ["src/content.js"],
       "css": ["src/styles.css"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["http://127.0.0.1/*", "http://localhost/*"],
+      "js": ["src/prwatch.js"],
       "run_at": "document_idle"
     }
   ],

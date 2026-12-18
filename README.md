@@ -115,6 +115,19 @@ The extension icon should appear in your toolbar.
    `chrome://extensions` → the extension → "service worker" link. RPC/auth
    errors are logged there.
 
+## prwatch dashboard
+
+The extension also runs on `http://127.0.0.1` and `http://localhost` pages, where `src/prwatch.js` serves
+leave status to the prwatch dashboard. It only answers pages that declare
+`<meta name="application-name" content="prwatch">`, and only messages from the page itself:
+
+- The page posts `{source: "prwatch", type: "hello"}`; the extension answers `{source: "prwatch-leave", type: "ready"}`.
+- The page posts `{source: "prwatch", type: "leave-request", logins: [...]}` (at most 100 logins).
+- The extension runs the same `CHECK_LEAVE` lookup as on GitHub and posts back
+  `{source: "prwatch-leave", type: "status", ok, code, logins, results}`.
+
+After pulling this change, reload the extension in `chrome://extensions` so Chrome picks up the new content script.
+
 ## Deployment
 
 This is currently a local/unpacked extension, not published to the Chrome
